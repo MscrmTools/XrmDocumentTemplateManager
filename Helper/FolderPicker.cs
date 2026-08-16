@@ -20,9 +20,11 @@ namespace Futurez.Xrm.Tools
             {
                 return PickVista(owner, title, initialFolder);
             }
-            catch (Exception)
+            catch (Exception ex) when (!IsFatal(ex))
             {
-                // Anything odd about the shell (older OS, blocked COM) falls back to the old dialog.
+                // Anything odd about the shell (older OS, blocked COM, a failure HRESULT out of
+                // Show) falls back to the old dialog. Conditions we could not sensibly recover
+                // from are let through instead of being masked by a working-looking dialog.
                 return PickLegacy(title, initialFolder);
             }
         }
@@ -41,22 +43,45 @@ namespace Futurez.Xrm.Tools
                     object item;
                     if (SHCreateItemFromParsingName(start, IntPtr.Zero, typeof(IShellItem).GUID, out item) == 0)
                     {
-                        dialog.SetFolder((IShellItem)item);
+                        try
+                        {
+                            dialog.SetFolder((IShellItem)item);
+                        }
+                        finally
+                        {
+                            Marshal.ReleaseComObject(item);
+                        }
                     }
                 }
 
                 var hwnd = owner != null ? owner.Handle : IntPtr.Zero;
-                if (dialog.Show(hwnd) != 0)
+                var hr = dialog.Show(hwnd);
+                if (hr == ERROR_CANCELLED)
                 {
-                    return null; // cancelled
+                    return null;
+                }
+
+                if (hr != 0)
+                {
+                    // Show is PreserveSig, so a real failure arrives as an HRESULT rather than as
+                    // an exception. Without this it would be indistinguishable from a cancel, and
+                    // Pick would return null instead of falling back to the legacy dialog.
+                    throw Marshal.GetExceptionForHR(hr)
+                        ?? new COMException("IFileOpenDialog.Show failed.", hr);
                 }
 
                 IShellItem result;
                 dialog.GetResult(out result);
-                string path;
-                result.GetDisplayName(SIGDN_FILESYSPATH, out path);
-                Marshal.ReleaseComObject(result);
-                return path;
+                try
+                {
+                    string path;
+                    result.GetDisplayName(SIGDN_FILESYSPATH, out path);
+                    return path;
+                }
+                finally
+                {
+                    Marshal.ReleaseComObject(result);
+                }
             }
             finally
             {
@@ -95,6 +120,18 @@ namespace Futurez.Xrm.Tools
                 return null;
             }
         }
+
+        /// <summary>
+        /// Conditions a second dialog is not going to help with, and which the fallback would
+        /// only make harder to diagnose by hiding behind a working-looking picker.
+        /// </summary>
+        private static bool IsFatal(Exception ex)
+        {
+            return ex is OutOfMemoryException || ex is AccessViolationException;
+        }
+
+        /// <summary>HRESULT_FROM_WIN32(ERROR_CANCELLED), i.e. the user closed the dialog.</summary>
+        private const int ERROR_CANCELLED = unchecked((int)0x800704C7);
 
         private const uint FOS_PICKFOLDERS = 0x00000020;
         private const uint FOS_FORCEFILESYSTEM = 0x00000040;
